@@ -1,8 +1,11 @@
-/* eslint-disable no-constant-condition */
-
 import { getConfig } from '@/lib/config';
 import { db } from '@/lib/db';
-import { fetchLive } from '@/lib/live-http';
+import {
+  decodeLiveDocument,
+  fetchLiveBytes,
+  LIVE_EPG_FETCH_TIMEOUT_MS,
+  LIVE_SOURCE_FETCH_TIMEOUT_MS,
+} from '@/lib/live-http';
 
 const defaultUA = 'AptvPlayer/1.4.10';
 
@@ -10,7 +13,9 @@ export const DEFAULT_LIVE_REFRESH_INTERVAL_HOURS = 12;
 
 let lastGlobalLiveRefreshTime = 0;
 
-export function getLiveRefreshIntervalHours(refreshIntervalHours?: number): number {
+export function getLiveRefreshIntervalHours(
+  refreshIntervalHours?: number
+): number {
   const normalizedInterval = Number(refreshIntervalHours);
 
   if (!Number.isFinite(normalizedInterval) || normalizedInterval <= 0) {
@@ -49,6 +54,32 @@ export interface LiveChannels {
 }
 
 const cachedLiveChannels: { [key: string]: LiveChannels } = {};
+const liveRefreshInflight = new Map<string, Promise<number>>();
+
+export type LiveRefreshOptions = {
+  sourceTimeoutMs?: number;
+  epgTimeoutMs?: number;
+};
+
+type RefreshableLiveSource = {
+  key: string;
+  name: string;
+  url: string;
+  ua?: string;
+  epg?: string;
+  from: 'config' | 'custom';
+  channelNumber?: number;
+  disabled?: boolean;
+};
+
+function liveRefreshInflightKey(liveInfo: RefreshableLiveSource) {
+  return [
+    liveInfo.key,
+    liveInfo.url,
+    liveInfo.ua || '',
+    liveInfo.epg || '',
+  ].join('\0');
+}
 
 export function deleteCachedLiveChannels(key: string) {
   delete cachedLiveChannels[key];
@@ -73,28 +104,46 @@ export async function getCachedLiveChannels(
   return cachedLiveChannels[key] || null;
 }
 
-export async function refreshLiveChannels(liveInfo: {
-  key: string;
-  name: string;
-  url: string;
-  ua?: string;
-  epg?: string;
-  from: 'config' | 'custom';
-  channelNumber?: number;
-  disabled?: boolean;
-}): Promise<number> {
+export function refreshLiveChannels(
+  liveInfo: RefreshableLiveSource,
+  options?: LiveRefreshOptions
+): Promise<number> {
+  const inflightKey = liveRefreshInflightKey(liveInfo);
+  const existing = liveRefreshInflight.get(inflightKey);
+  if (existing) {
+    return existing;
+  }
+
+  const job = refreshLiveChannelsOnce(liveInfo, options).finally(() => {
+    if (liveRefreshInflight.get(inflightKey) === job) {
+      liveRefreshInflight.delete(inflightKey);
+    }
+  });
+  liveRefreshInflight.set(inflightKey, job);
+  return job;
+}
+
+async function refreshLiveChannelsOnce(
+  liveInfo: RefreshableLiveSource,
+  options?: LiveRefreshOptions
+): Promise<number> {
   if (cachedLiveChannels[liveInfo.key]) {
     delete cachedLiveChannels[liveInfo.key];
   }
   const ua = liveInfo.ua || defaultUA;
-  const response = await fetchLive(liveInfo.url, ua);
+  const sourceTimeoutMs =
+    options?.sourceTimeoutMs ?? LIVE_SOURCE_FETCH_TIMEOUT_MS;
+  const epgTimeoutMs = options?.epgTimeoutMs ?? LIVE_EPG_FETCH_TIMEOUT_MS;
+  const response = await fetchLiveBytes(liveInfo.url, ua, sourceTimeoutMs);
   if (!response.ok) {
     const mitigated = response.headers.get('cf-mitigated');
     throw new Error(
-      `直播源请求失败: HTTP ${response.status}${mitigated ? ' (Cloudflare challenge)' : ''}, ua=${ua}`
+      `直播源请求失败: HTTP ${response.status}${
+        mitigated ? ' (Cloudflare challenge)' : ''
+      }, ua=${ua}`
     );
   }
-  const data = await response.text();
+  const data = await decodeLiveDocument(response.body);
   const result = isM3UContent(data)
     ? parseM3U(liveInfo.key, data)
     : parseTxtLive(liveInfo.key, data);
@@ -102,7 +151,7 @@ export async function refreshLiveChannels(liveInfo: {
   const tvgIds = result.channels
     .map((channel) => channel.tvgId)
     .filter((tvgId) => tvgId);
-  const epgs = await parseEpg(epgUrl, liveInfo.ua || defaultUA, tvgIds);
+  const epgs = await parseEpg(epgUrl, ua, tvgIds, epgTimeoutMs);
   cachedLiveChannels[liveInfo.key] = {
     channelNumber: result.channels.length,
     channels: result.channels,
@@ -115,7 +164,8 @@ export async function refreshLiveChannels(liveInfo: {
 async function parseEpg(
   epgUrl: string,
   ua: string,
-  tvgIds: string[]
+  tvgIds: string[],
+  timeoutMs: number
 ): Promise<{
   [key: string]: {
     start: string;
@@ -128,171 +178,19 @@ async function parseEpg(
   }
 
   const tvgs = new Set(tvgIds);
-  const result: {
-    [key: string]: { start: string; end: string; title: string }[];
-  } = {};
 
   try {
-    const response = await fetchLive(epgUrl, ua);
+    const response = await fetchLiveBytes(epgUrl, ua, timeoutMs);
     if (!response.ok) {
       return {};
     }
 
-    // 检查是否是 gzip 压缩文件
-    const isGzip =
-      epgUrl.endsWith('.gz') ||
-      response.headers.get('content-encoding') === 'gzip';
-
-    // 使用 ReadableStream 逐行处理，避免将整个文件加载到内存
-    let reader;
-
-    // 如果是 gzip 压缩，需要先解压
-    if (isGzip && typeof DecompressionStream !== 'undefined') {
-      // 浏览器环境或支持 DecompressionStream 的环境
-      if (!response.body) {
-        return {};
-      }
-      const decompressedStream = response.body.pipeThrough(
-        new DecompressionStream('gzip')
-      );
-      reader = decompressedStream.getReader();
-    } else if (isGzip) {
-      // Node.js 环境，使用 zlib
-      reader = response.body?.getReader();
-      if (!reader) {
-        return {};
-      }
-      // 需要将整个响应读取后再解压（因为 zlib 不支持流式 ReadableStream）
-      const chunks: Uint8Array[] = [];
-      while (true) {
-        const { done, value } = await reader.read();
-        if (done) break;
-        chunks.push(value);
-      }
-
-      // 合并所有 chunks
-      const totalLength = chunks.reduce((acc, chunk) => acc + chunk.length, 0);
-      const allChunks = new Uint8Array(totalLength);
-      let offset = 0;
-      for (const chunk of chunks) {
-        allChunks.set(chunk, offset);
-        offset += chunk.length;
-      }
-
-      // 使用 zlib 解压
-      const zlib = await import('zlib');
-      const decompressed = zlib.gunzipSync(Buffer.from(allChunks));
-
-      // 创建一个新的 ReadableStream 从解压后的数据
-      const decompressedText = decompressed.toString('utf-8');
-      const lines = decompressedText.split('\n');
-
-      // 直接处理解压后的文本
-      return parseEpgLines(lines, tvgs);
-    } else {
-      // 非压缩文件
-      reader = response.body?.getReader();
-      if (!reader) {
-        return {};
-      }
-    }
-
-    const decoder = new TextDecoder();
-    let buffer = '';
-    // 频道ID映射：数字ID -> 频道名称
-    const channelIdMap: { [key: string]: string } = {};
-    let currentChannelId = '';
-    let currentTvgId = '';
-    let currentProgram: { start: string; end: string; title: string } | null =
-      null;
-    let shouldSkipCurrentProgram = false;
-
-    while (true) {
-      const { done, value } = await reader.read();
-      if (done) break;
-
-      buffer += decoder.decode(value, { stream: true });
-      const lines = buffer.split('\n');
-
-      // 保留最后一行（可能不完整）
-      buffer = lines.pop() || '';
-
-      // 处理完整的行
-      for (const line of lines) {
-        const trimmedLine = line.trim();
-        if (!trimmedLine) continue;
-
-        // 解析 <channel> 标签，建立ID映射
-        if (trimmedLine.startsWith('<channel id=')) {
-          const channelIdMatch = trimmedLine.match(/id="([^"]*)"/);
-          currentChannelId = channelIdMatch ? channelIdMatch[1] : '';
-        }
-        // 解析 <display-name> 标签，获取频道名称
-        if (trimmedLine.includes('<display-name') && currentChannelId) {
-          const displayNameMatch = trimmedLine.match(
-            /<display-name(?:\s+[^>]*)?>(.*?)<\/display-name>/
-          );
-          if (displayNameMatch) {
-            const displayName = displayNameMatch[1];
-            channelIdMap[currentChannelId] = displayName;
-            currentChannelId = '';
-          }
-        }
-        // 解析 <programme> 标签（注意：不使用 else if，因为可能和 </programme> 在同一行）
-        if (trimmedLine.includes('<programme')) {
-          // 提取频道ID
-          const channelIdMatch = trimmedLine.match(/channel="([^"]*)"/);
-          const channelId = channelIdMatch ? channelIdMatch[1] : '';
-
-          // 通过映射获取频道名称，如果映射不存在则直接使用channelId
-          // 这样可以同时支持两种格式：
-          // 1. channel="1" 需要映射到 "CCTV1"
-          // 2. channel="CCTV1" 直接使用
-          currentTvgId = channelIdMap[channelId] || channelId;
-
-          // 提取开始时间
-          const startMatch = trimmedLine.match(/start="([^"]*)"/);
-          const start = startMatch ? startMatch[1] : '';
-
-          // 提取结束时间
-          const endMatch = trimmedLine.match(/stop="([^"]*)"/);
-          const end = endMatch ? endMatch[1] : '';
-
-          if (currentTvgId && start && end) {
-            currentProgram = { start, end, title: '' };
-            // 优化：如果当前频道不在我们关注的列表中，标记为跳过
-            shouldSkipCurrentProgram = !tvgs.has(currentTvgId);
-          }
-        }
-        // 解析 <title> 标签 - 只有在需要解析当前节目时才处理
-        if (
-          trimmedLine.includes('<title') &&
-          currentProgram &&
-          !shouldSkipCurrentProgram
-        ) {
-          // 处理带有语言属性的title标签，如 <title lang="zh">远方的家2025-60</title>
-          const titleMatch = trimmedLine.match(
-            /<title(?:\s+[^>]*)?>(.*?)<\/title>/
-          );
-          if (titleMatch && currentProgram) {
-            currentProgram.title = titleMatch[1];
-
-            // 保存节目信息（这里不需要再检查tvgs.has，因为shouldSkipCurrentProgram已经确保了相关性）
-            if (!result[currentTvgId]) {
-              result[currentTvgId] = [];
-            }
-            result[currentTvgId].push({ ...currentProgram });
-
-            currentProgram = null;
-          }
-        }
-      }
-    }
-  } catch (error) {
-    // ignore
+    const text = await decodeLiveDocument(response.body);
+    return parseEpgLines(text.split('\n'), tvgs);
+  } catch {
+    // 节目单失败时保留频道列表，连接已在 fetchLiveBytes 里释放
+    return {};
   }
-
-  return result;
 }
 
 // 辅助函数：解析 EPG 行
