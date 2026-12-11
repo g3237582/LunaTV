@@ -4,14 +4,15 @@ import { isCloudflareEnvironment } from '@/lib/bangumi.server';
 import { safeFetch } from '@/lib/safe-http';
 
 /**
- * 直播源列表很小，30 秒足够慢速拉取完成。
- * 和 safe-http 里代理 agent 的 30 秒超时对齐，避免一条卡住的连接长期占着出站流。
+ * 容器里用 node-fetch 拉 1–3 MB 的频道列表要几十秒到两分多钟，
+ * 30 秒会把还能下完的列表截断。180 秒盖住已测到的最慢成功下载（约 134 秒），
+ * 停滞的连接仍会在截止时间后关掉。
  */
-export const LIVE_SOURCE_FETCH_TIMEOUT_MS = 30_000;
+export const LIVE_SOURCE_FETCH_TIMEOUT_MS = 180_000;
 
 /**
- * 节目单（XML / gzip）比频道列表大。120 秒允许慢速下完，
- * 同时保证停滞的连接不会一直挂着。
+ * 节目单保持 120 秒。线上报出的超时都是频道列表的 30 秒，
+ * 没有节目单超过 120 秒的测量。
  * node-fetch 收到响应头后会清掉请求超时，所以这个截止时间必须覆盖读 body。
  */
 export const LIVE_EPG_FETCH_TIMEOUT_MS = 120_000;
