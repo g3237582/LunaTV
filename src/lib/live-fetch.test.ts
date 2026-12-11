@@ -335,8 +335,8 @@ describe('live source and EPG fetches', () => {
     expect(open.size).toBe(0);
   }, 2000);
 
-  it('uses a 30s playlist deadline and a 120s EPG deadline', () => {
-    expect(LIVE_SOURCE_FETCH_TIMEOUT_MS).toBe(30_000);
+  it('uses a 180s playlist deadline and a 120s EPG deadline', () => {
+    expect(LIVE_SOURCE_FETCH_TIMEOUT_MS).toBe(180_000);
     expect(LIVE_EPG_FETCH_TIMEOUT_MS).toBe(120_000);
   });
 
